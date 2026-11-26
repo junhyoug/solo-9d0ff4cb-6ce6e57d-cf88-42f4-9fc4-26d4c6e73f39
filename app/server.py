@@ -16,11 +16,13 @@ from .oci import (
 from .releases import ReleaseManager
 
 
-def create_app(layout_path, chunk_size=DEFAULT_CHUNK_SIZE, pre_commit_hook=None):
+def create_app(layout_path, chunk_size=DEFAULT_CHUNK_SIZE, pre_commit_hook=None,
+               chunk_hook=None):
     app = Flask(__name__)
     layout = OciLayout(layout_path)
     manager = ReleaseManager(layout, chunk_size=chunk_size,
-                             pre_commit_hook=pre_commit_hook)
+                             pre_commit_hook=pre_commit_hook,
+                             chunk_hook=chunk_hook)
     app.extensions["oci_layout"] = layout
     app.extensions["release_manager"] = manager
 

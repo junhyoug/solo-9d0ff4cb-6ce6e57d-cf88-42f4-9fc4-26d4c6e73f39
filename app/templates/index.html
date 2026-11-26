@@ -231,11 +231,22 @@ async function pollJobs() {
   for (const j of data.jobs) {
     const p = j.progress || {};
     const pct = p.files_total ? Math.round(100 * (p.files_done || 0) / p.files_total) : 0;
+    // 进行中的任务显示正在校验的 blob；验层中途被中止的冲突任务
+    // 显示停在哪一层、读了多少字节（提交期冲突的不显示）
+    const stoppedMidVerify = j.status === "conflict" &&
+        (p.files_done || 0) < (p.files_total || 0);
+    let stopLine = "";
+    if (p.current && (["verifying", "committing"].includes(j.status) || stoppedMidVerify)) {
+      const label = j.status === "conflict" ? "停在" : "正在";
+      const done = (p.bytes_done || 0).toLocaleString();
+      const total = p.bytes_total ? " / " + p.bytes_total.toLocaleString() : "";
+      stopLine = `<br><span class="muted">${label} <code>${short(p.current)}</code> · 已读 ${done}${total} 字节</span>`;
+    }
     const tr = document.createElement("tr");
     tr.innerHTML = `<td class="mono">${j.id}</td><td class="mono"></td>
       <td><span class="pill ${j.status}">${STATUS_TEXT[j.status] || j.status}</span></td>
       <td><div class="progressbar"><div style="width:${pct}%"></div></div>
-          <span class="muted">${p.files_done || 0}/${p.files_total || 0} 文件</span></td>
+          <span class="muted">${p.files_done || 0}/${p.files_total || 0} 文件</span>${stopLine}</td>
       <td></td><td class="mono"></td>`;
     tr.children[1].textContent = j.tag;
     tr.children[4].textContent = j.message || "";

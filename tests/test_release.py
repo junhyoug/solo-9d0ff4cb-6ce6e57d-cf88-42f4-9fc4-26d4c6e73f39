@@ -12,6 +12,7 @@ import time
 import pytest
 
 from app.oci import OciLayout
+from app.releases import ReleaseManager
 from app.sampledata import REVISIONS, build_sample_layout
 from app.server import create_app
 
@@ -265,3 +266,191 @@ def test_stale_expected_digest_rejected_even_without_race(client):
     job = wait_job(client, resp.get_json()["job"]["id"])
     assert job["status"] == "conflict"
     assert tag_digest(client) == old
+
+
+# ---------------------------------------------------------------------
+# early abort: tag moved while a job is still verifying
+# ---------------------------------------------------------------------
+
+def big_layer_gate():
+    """chunk_hook factory: park the first job that starts reading a
+    >1 MiB blob until the test releases it.  Returns (hook, entered,
+    release)."""
+    entered = threading.Event()
+    release = threading.Event()
+
+    def hook(job, done, total):
+        if total > 1024 * 1024 and not entered.is_set():
+            entered.set()
+            assert release.wait(15)
+
+    return hook, entered, release
+
+
+def test_tag_move_during_verification_aborts_early(layout_path):
+    """读盘时换版：A 正在分块验大层，B 抢先发布同一标签成功；A 最多读完
+    当前一块即按冲突结束，不再读剩余的大层。"""
+    hook, entered, release = big_layer_gate()
+    app = create_app(layout_path, chunk_size=4096, chunk_hook=hook)
+    client = app.test_client()
+    digests = digest_by_tag(client)
+    old = tag_digest(client)
+
+    resp = post_release(client, "demo:latest",
+                        digests["demo:1.1.0-amd64"], digests["demo:1.1.0-arm64"],
+                        old)
+    assert resp.status_code == 202
+    job_a_id = resp.get_json()["job"]["id"]
+    assert entered.wait(15), "job A never started reading the big layer"
+
+    # 竞争发布抢先换版（同样的候选清单，走完整流水线）
+    resp_b = post_release(client, "demo:latest",
+                          digests["demo:1.1.0-amd64"], digests["demo:1.1.0-arm64"],
+                          old)
+    job_b = wait_job(client, resp_b.get_json()["job"]["id"])
+    assert job_b["status"] == "done"
+    moved = job_b["result"]["index_digest"]
+
+    release.set()
+    job_a = wait_job(client, job_a_id)
+    assert job_a["status"] == "conflict"
+    assert "刷新" in job_a["message"]
+    assert "停在" in job_a["message"]
+    prog = job_a["progress"]
+    # 停在大层上：已开始读（>0），但最多读完当前一块（<= chunk_size），远未读完
+    assert prog["current"] is not None
+    assert 0 < prog["bytes_done"] <= 4096
+    assert prog["bytes_done"] < prog["bytes_total"]
+    assert prog["files_done"] < prog["files_total"]
+    # 标签保持为抢先者的值
+    assert tag_digest(client) == moved
+
+
+def test_tag_moved_back_still_conflicts(layout_path):
+    """摘要改回原值：A 验层完成后在提交前被挂起；期间标签先被别的发布
+    拨走、又被拨回原摘要。A 仍不得提交，按冲突结束。"""
+    entered = threading.Event()
+    release = threading.Event()
+
+    def hook(job):
+        # 只闸住第一笔（A），后续拨标签的发布照常通行
+        if job.tag == "demo:latest" and not entered.is_set():
+            entered.set()
+            assert release.wait(15)
+
+    app = create_app(layout_path, chunk_size=1024, pre_commit_hook=hook)
+    client = app.test_client()
+    digests = digest_by_tag(client)
+    old = tag_digest(client)
+
+    resp = post_release(client, "demo:latest",
+                        digests["demo:1.1.0-amd64"], digests["demo:1.1.0-arm64"],
+                        old)
+    job_a_id = resp.get_json()["job"]["id"]
+    assert entered.wait(15)
+
+    # 另一笔发布把 demo:latest 拨到 1.1.0 的索引
+    resp_b = post_release(client, "demo:latest",
+                          digests["demo:1.1.0-amd64"], digests["demo:1.1.0-arm64"],
+                          old)
+    job_b = wait_job(client, resp_b.get_json()["job"]["id"])
+    assert job_b["status"] == "done"
+    moved = job_b["result"]["index_digest"]
+    assert tag_digest(client) == moved
+
+    # 再一笔把标签拨回原摘要（重发现役的 1.0.0 内容）
+    resp_c = post_release(client, "demo:latest",
+                          digests["demo:1.0.0-amd64"], digests["demo:1.0.0-arm64"],
+                          moved)
+    job_c = wait_job(client, resp_c.get_json()["job"]["id"])
+    assert job_c["status"] == "done"
+    assert tag_digest(client) == old  # 摘要确实回到了原值
+
+    release.set()
+    job_a = wait_job(client, job_a_id)
+    assert job_a["status"] == "conflict"
+    assert "改动" in job_a["message"] and "刷新" in job_a["message"]
+    # A 没有趁机提交：标签仍是原值，A 没有结果
+    assert tag_digest(client) == old
+    assert job_a["result"] is None
+
+
+def test_unrelated_changes_do_not_disturb_verification(layout_path):
+    """照常进行：A 验层被闸住期间，其他标签换版、同摘要重发、另一笔
+    提交失败都不影响 A；放行后 A 照常完成。"""
+    hook, entered, release = big_layer_gate()
+    app = create_app(layout_path, chunk_size=4096, chunk_hook=hook)
+    client = app.test_client()
+    digests = digest_by_tag(client)
+    old = tag_digest(client)
+
+    resp = post_release(client, "demo:latest",
+                        digests["demo:1.1.0-amd64"], digests["demo:1.1.0-arm64"],
+                        old)
+    job_a_id = resp.get_json()["job"]["id"]
+    assert entered.wait(15)
+
+    # (a) 其他标签换版：demo:next 正常发布
+    resp_b = post_release(client, "demo:next",
+                          digests["demo:1.1.0-amd64"], digests["demo:1.1.0-arm64"],
+                          "")
+    job_b = wait_job(client, resp_b.get_json()["job"]["id"])
+    assert job_b["status"] == "done"
+
+    # (b) 同摘要重发：把现役内容重新发到 demo:latest，摘要不变
+    resp_c = post_release(client, "demo:latest",
+                          digests["demo:1.0.0-amd64"], digests["demo:1.0.0-arm64"],
+                          old)
+    job_c = wait_job(client, resp_c.get_json()["job"]["id"])
+    assert job_c["status"] == "done"
+    assert job_c["result"]["index_digest"] == old  # 重发产物与现役摘要一致
+    assert tag_digest(client) == old
+
+    # (c) 另一笔提交失败：过期 expected → 冲突
+    resp_d = post_release(client, "demo:latest",
+                          digests["demo:1.0.0-amd64"], digests["demo:1.0.0-arm64"],
+                          "sha256:" + "0" * 64)
+    job_d = wait_job(client, resp_d.get_json()["job"]["id"])
+    assert job_d["status"] == "conflict"
+
+    # A 未被任何一笔打扰，放行后照常完成
+    release.set()
+    job_a = wait_job(client, job_a_id)
+    assert job_a["status"] == "done"
+    assert job_a["progress"]["files_done"] == job_a["progress"]["files_total"]
+    assert tag_digest(client) == job_a["result"]["index_digest"]
+
+
+def test_index_reads_do_not_scale_with_chunks(layout_path):
+    """index.json 读取次数不随验层分块数增长：用 64 字节小块验完全部
+    层（数万个块），index.json 的读取次数仍是个位数。"""
+    layout = OciLayout(layout_path)
+    tags = layout.tags()
+    expected = tags["demo:latest"]["digest"]
+    amd64 = tags["demo:1.1.0-amd64"]["digest"]
+    arm64 = tags["demo:1.1.0-arm64"]["digest"]
+
+    chunks = {"n": 0}
+
+    def count_chunk(job, done, total):
+        chunks["n"] += 1
+
+    manager = ReleaseManager(layout, chunk_size=64, chunk_hook=count_chunk)
+
+    reads = {"n": 0}
+    real_read_index = layout.read_index
+
+    def counting_read_index():
+        reads["n"] += 1
+        return real_read_index()
+
+    layout.read_index = counting_read_index
+    job = manager.submit("demo:latest", amd64, arm64, expected)
+    deadline = time.time() + 30
+    while job.to_dict()["status"] not in TERMINAL and time.time() < deadline:
+        time.sleep(0.02)
+    assert job.to_dict()["status"] == "done"
+    # 确认确实经历了数万个分块，否则下面的上界断言没有意义
+    assert chunks["n"] > 10000
+    # 每块的"标签是否被动过"检查全部走内存，index.json 只读了常数次
+    assert reads["n"] <= 10

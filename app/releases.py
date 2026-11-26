@@ -11,6 +11,16 @@ layers are being hashed.  The only mutation is the final atomic tag
 update, guarded by the digest the operator saw when selecting the
 manifests; if verification or the index write fails, the live tag is
 left untouched.
+
+Early abort: every job snapshots the tag's in-memory generation when it
+is accepted.  Once another release in this process successfully moves
+that tag to a different digest, the still-verifying job stops after at
+most the chunk it is currently reading and ends in CONFLICT instead of
+hashing the remaining layers to no avail.  The same generation is
+re-checked inside the commit lock, so a job whose tag was moved — even
+moved back to the digest it saw — can never commit.  Moves of other
+tags, re-publishing the digest the tag already points at, and failed
+commits do not bump the generation and leave verifying jobs alone.
 """
 
 from __future__ import annotations
@@ -42,12 +52,16 @@ TERMINAL = {DONE, FAILED, CONFLICT}
 
 
 class ReleaseJob:
-    def __init__(self, tag: str, amd64: str, arm64: str, expected_tag_digest):
+    def __init__(self, tag: str, amd64: str, arm64: str, expected_tag_digest,
+                 tag_generation: int = 0):
         self.id = uuid.uuid4().hex[:12]
         self.tag = tag
         self.amd64 = amd64
         self.arm64 = arm64
         self.expected_tag_digest = expected_tag_digest
+        # In-memory generation of the tag at accept time; the job aborts
+        # as soon as the layout reports a different one.
+        self.tag_generation = tag_generation
         self.status = VERIFYING
         self.message = "校验清单与层"
         self.created = time.time()
@@ -81,12 +95,15 @@ class ReleaseJob:
 
 class ReleaseManager:
     def __init__(self, layout: OciLayout, chunk_size: int = DEFAULT_CHUNK_SIZE,
-                 pre_commit_hook=None):
+                 pre_commit_hook=None, chunk_hook=None):
         self.layout = layout
         self.chunk_size = chunk_size
         # Test/demo hook invoked after successful verification, just before
         # the index is written and the tag is moved.
         self.pre_commit_hook = pre_commit_hook
+        # Test/demo hook invoked as chunk_hook(job, done, total) after
+        # every verified chunk.
+        self.chunk_hook = chunk_hook
         self._jobs: dict[str, ReleaseJob] = {}
         self._lock = threading.Lock()
 
@@ -106,7 +123,8 @@ class ReleaseManager:
         for digest in (amd64_digest, arm64_digest):
             if self.layout.find_descriptor(digest) is None:
                 raise OciError(f"清单不在 index.json 中: {digest}")
-        job = ReleaseJob(tag, amd64_digest, arm64_digest, expected_tag_digest)
+        job = ReleaseJob(tag, amd64_digest, arm64_digest, expected_tag_digest,
+                         tag_generation=self.layout.tag_generation(tag))
         with self._lock:
             self._jobs[job.id] = job
         threading.Thread(target=self._run, args=(job,),
@@ -137,9 +155,48 @@ class ReleaseManager:
     def _fail(self, job: ReleaseJob, message: str):
         self._set(job, FAILED, message)
 
+    def _abort_if_tag_moved(self, job: ReleaseJob):
+        """Raise TagConflictError if the tag's generation moved on.
+
+        Cheap in-memory check (no index.json read), safe to call once per
+        chunk; the current digest is only read from disk once, when the
+        abort actually fires, to build a useful message.
+        """
+        if self.layout.tag_generation(job.tag) == job.tag_generation:
+            return
+        current = None
+        desc = self.layout.tags().get(job.tag)
+        if desc is not None:
+            current = desc.get("digest")
+        raise TagConflictError(job.tag, job.expected_tag_digest, current)
+
+    def _conflict_message(self, job: ReleaseJob, exc: TagConflictError) -> str:
+        expected = exc.expected or "(不存在)"
+        current = exc.current or "(不存在)"
+        if exc.expected == exc.current:
+            # The tag was moved and later moved back to the digest the
+            # operator saw; the generation check is what caught it.
+            msg = (f"标签 {job.tag} 在本次发布进行中被改动过"
+                   "（摘要曾变化，当前恰好又与选择时相同），"
+                   "按冲突处理，请刷新后重试")
+        else:
+            msg = (f"标签 {job.tag} 的摘要已变为 {current}，"
+                   f"与选择清单时所见的 {expected} 不同，请刷新后重试")
+        if job.status == VERIFYING:
+            # Aborted mid-verification: report exactly where it stopped.
+            with job.lock:
+                stopped = job.progress.get("current")
+                done = job.progress.get("bytes_done") or 0
+                total = job.progress.get("bytes_total") or 0
+            if stopped:
+                msg += f"；已停在 {stopped}（该层已读 {done}/{total} 字节）"
+        return msg
+
     def _run(self, job: ReleaseJob):
         try:
             self._execute(job)
+        except TagConflictError as exc:
+            self._set(job, CONFLICT, self._conflict_message(job, exc))
         except BlobVerificationError as exc:
             self._fail(job, f"校验失败: {exc}")
         except (OciError, ValueError, KeyError) as exc:
@@ -177,7 +234,9 @@ class ReleaseManager:
         revision = rev_amd64
 
         # 2. Chunked verification of each manifest and every blob it
-        #    references (config + layers): size and digest.
+        #    references (config + layers): size and digest.  If the tag
+        #    is moved by another release in the meantime, the abort check
+        #    stops the job after at most the chunk already being read.
         files = []
         for arch in EXPECTED_ARCHES:
             descriptor, info = infos[arch]
@@ -198,16 +257,22 @@ class ReleaseManager:
             def on_chunk(done, total, job=job):
                 with job.lock:
                     job.progress.update(bytes_done=done, bytes_total=total)
+                if self.chunk_hook:
+                    self.chunk_hook(job, done, total)
 
             self.layout.verify_blob(
                 fdesc["digest"], fdesc.get("size"),
                 chunk_size=self.chunk_size, progress=on_chunk,
+                abort_check=lambda: self._abort_if_tag_moved(job),
             )
             with job.lock:
                 job.progress["files_done"] = index + 1
 
         # 3. Both arches verified and from the same commit: build the
-        #    multi-arch index, store it, then move the tag.
+        #    multi-arch index, store it, then move the tag.  Skip the
+        #    work if the tag already moved; the final update_tag re-checks
+        #    digest and generation atomically either way.
+        self._abort_if_tag_moved(job)
         self._set(job, COMMITTING, "生成多架构索引并更新标签")
         if self.pre_commit_hook:
             self.pre_commit_hook(job)
@@ -231,17 +296,13 @@ class ReleaseManager:
             "size": len(index_bytes),
             "annotations": {REVISION_ANNOTATION: revision},
         }
-        try:
-            self.layout.update_tag(job.tag, tag_descriptor,
-                                   job.expected_tag_digest)
-        except TagConflictError as exc:
-            self._set(
-                job, CONFLICT,
-                f"标签 {job.tag} 的摘要已变为 "
-                f"{exc.current or '(不存在)'}，与选择清单时所见的 "
-                f"{exc.expected or '(不存在)'} 不同，请刷新后重试",
-            )
-            return
+        # Atomic commit: the digest the operator saw plus the generation
+        # snapshot from accept time are both re-checked under the index
+        # lock; TagConflictError propagates to _run -> CONFLICT.
+        self.layout.update_tag(
+            job.tag, tag_descriptor, job.expected_tag_digest,
+            expected_generation=job.tag_generation,
+        )
         with job.lock:
             job.result = {
                 "index_digest": index_digest,

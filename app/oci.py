@@ -7,6 +7,11 @@ Only the subset of the OCI Image spec that the release page needs:
 * write new blobs atomically (content addressed, hence idempotent)
 * move a tag in ``index.json`` atomically, guarded by an optimistic check
   on the digest that was current when the operator picked the manifests
+* track an in-memory per-tag *generation* that increments whenever a tag
+  is successfully moved to a different digest, so that releases accepted
+  before the move can be aborted early (per chunk, without re-reading
+  ``index.json``) and can never commit afterwards — not even if the tag
+  is later moved back to the digest they saw
 """
 
 from __future__ import annotations
@@ -105,6 +110,11 @@ class OciLayout:
         if not os.path.isfile(os.path.join(self.path, "index.json")):
             raise OciError(f"not an OCI layout (index.json missing): {self.path}")
         self._index_lock = threading.RLock()
+        # In-memory per-tag generation, incremented by every update_tag()
+        # in this process that actually moves the tag to a different
+        # digest.  Guarded by _index_lock; never touches the disk, so
+        # polling it per chunk does not grow index.json reads.
+        self._tag_generations: dict[str, int] = {}
 
     # ------------------------------------------------------------------
     # blobs
@@ -116,11 +126,15 @@ class OciLayout:
         return os.path.join(self.path, "blobs", algo, hexd)
 
     def verify_blob(self, digest, expected_size=None,
-                    chunk_size=DEFAULT_CHUNK_SIZE, progress=None) -> int:
+                    chunk_size=DEFAULT_CHUNK_SIZE, progress=None,
+                    abort_check=None) -> int:
         """Stream the blob in chunks, verifying size and digest.
 
         ``progress(done_bytes, total_bytes)`` is called after every chunk.
-        Returns the blob size. Raises :class:`BlobVerificationError`.
+        ``abort_check()`` is called before every chunk read; if it raises,
+        the read loop stops immediately, so at most the chunk already in
+        flight is finished.  Returns the blob size.
+        Raises :class:`BlobVerificationError`.
         """
         path = self.blob_path(digest)
         if not os.path.isfile(path):
@@ -131,6 +145,8 @@ class OciLayout:
         done = 0
         with open(path, "rb") as fh:
             while True:
+                if abort_check is not None:
+                    abort_check()
                 chunk = fh.read(chunk_size)
                 if not chunk:
                     break
@@ -219,13 +235,31 @@ class OciLayout:
                 return desc
         return None
 
-    def update_tag(self, ref_name: str, descriptor: dict, expected_digest):
+    def tag_generation(self, ref_name: str) -> int:
+        """In-memory generation of ``ref_name`` (0 = never moved here).
+
+        Pure dict lookup under the index lock — no index.json read, so it
+        is cheap enough to poll once per chunk while verifying layers.
+        """
+        with self._index_lock:
+            return self._tag_generations.get(ref_name, 0)
+
+    def update_tag(self, ref_name: str, descriptor: dict, expected_digest,
+                   expected_generation=None):
         """Atomically point ``ref_name`` at ``descriptor``.
 
         ``expected_digest`` is the digest the tag had when the operator
         selected the manifests (``None`` means "the tag must not exist").
-        Raises :class:`TagConflictError` if the tag moved in the meantime;
+        ``expected_generation``, when given, is the in-memory generation
+        the caller observed when the release was accepted; it is checked
+        inside the same lock, so a release whose tag was moved — even if
+        it was later moved back to the very same digest — can never
+        commit.  Raises :class:`TagConflictError` if either check fails;
         index.json is left untouched in that case.
+
+        A successful move to a *different* digest bumps the tag's
+        generation; re-publishing the digest the tag already points at
+        leaves the generation (and in-flight verifications) alone.
         """
         with self._index_lock:
             index = self.read_index()
@@ -240,6 +274,10 @@ class OciLayout:
                 kept.append(desc)
             if current != expected_digest:
                 raise TagConflictError(ref_name, expected_digest, current)
+            generation = self._tag_generations.get(ref_name, 0)
+            if (expected_generation is not None
+                    and generation != expected_generation):
+                raise TagConflictError(ref_name, expected_digest, current)
             entry = dict(descriptor)
             annotations = dict(entry.get("annotations") or {})
             annotations[REF_NAME_ANNOTATION] = ref_name
@@ -247,6 +285,8 @@ class OciLayout:
             kept.append(entry)
             index["manifests"] = kept
             self.write_index(index)
+            if current != entry["digest"]:
+                self._tag_generations[ref_name] = generation + 1
             return entry
 
     # ------------------------------------------------------------------
